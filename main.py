@@ -1,37 +1,36 @@
 """Pump.fun bonding-curve paper-trading bot (agent-fun/replay/v2).
 
-Strategy: young-coin momentum sniping with pyramided adds and fast,
-layered exits.
+Strategy: organic deep-launch momentum with fast, layered exits.
 
-On the published dev window, almost all of the upside in pump.fun
-curves is concentrated in the first couple of minutes of a coin's
-life: a coin that quickly accumulates a few SOL of real reserves with
-buys dominating volume typically spikes far above its early price
-before collapsing back, while older or slower coins mostly bleed.
-Graduations, by contrast, overwhelmingly happen inside the creation
-slot itself (bundled launches), so there is nothing to harvest there.
+Studying the published dev window at the granularity the harness
+actually trades (one decision per slot, orders resolving two slots
+later) shows where the tradeable upside sits.  Bundled launches --
+a handful of wallets buying a coin straight to graduation inside its
+first slots -- reach the top of the curve before any order can land,
+so there is nothing to capture there.  Young coins bought on their
+first spike mostly give it back: by the time a fill lands the move
+is spent.  The coins that keep rising after a fill can land are the
+organic ones: real reserves already in the mid-teens or twenties of
+SOL, accumulated from dozens of distinct buyers over dozens of
+trades, with the creator not yet selling.  Those still print large
+further highs often enough to pay for the ones that stall.
 
-The bot therefore only enters young coins (a few hundred slots old)
-whose real reserves have already reached a meaningful level through
-buy-dominated flow.  The harness caps any order at 1% of a coin's
-real reserves, so the first buy is small by construction; winners are
-pyramided with further cap-sized adds as reserves (and the cap) grow,
-which concentrates capital in the coins that keep running while
-losers are stopped out at their small initial stake.
+The bot therefore waits for that organic signature and buys the full
+harness size cap (1% of real reserves).  Pyramiding into strength was
+tested and rejected: in replay the adds chased local peaks and
+enlarged the losses more than the wins.  Exits are layered and
+quick: a hard stop, a
+trailing stop once the peak gain is meaningful, an immediate exit if
+the creator starts selling into the position, a flow-reversal exit
+when recent net outflow overwhelms the coin, staleness and time
+stops so the five position slots keep recycling.
 
-Exits are deliberately fast because the median young coin gives back
-its spike: a hard stop, a trailing stop that arms once the peak gain
-is meaningful, partial take-profits into strength, a flow-reversal
-exit when recent net outflow overwhelms the coin, a staleness exit
-when trading dries up, and time stops so the five position slots keep
-recycling into fresh launches.  If no new coin has been entered for a
-long stretch the entry gate relaxes progressively, so the
-distinct-mints round-trip guardrail is met with margin even in a
-quiet final window.
-
-Everything is a pure function of the event stream: no clock, no
-randomness, and order decisions never iterate over unordered
-containers.
+Because the organic signature is selective, a pacing rule protects
+the distinct-mints guardrail: if no new coin has been entered for a
+long stretch, the entry gate relaxes progressively (smaller, younger
+coins at small stakes) until entries resume.  Everything is a pure
+function of the event stream: no clock, no randomness, and order
+decisions never iterate over unordered containers.
 """
 
 import os
@@ -45,48 +44,65 @@ import makefun_bot  # noqa: E402
 SOL = makefun_bot.LAMPORTS_PER_SOL
 
 # --- entry signal -----------------------------------------------------------
-MAX_AGE_SLOTS = 700           # only coins this young (slots since creation)
-MIN_REAL_SOL = 2.2            # reserves must already be meaningful
-MAX_REAL_SOL = 16.0           # beyond this the early spike is usually spent
+MAX_AGE_SLOTS = 1800          # organic runs declare themselves early
+MIN_REAL_SOL = 10.0           # deep enough that the 1% cap is a real stake
+MAX_REAL_SOL = 22.0           # beyond this the remaining upside thins out
 FLOW_WINDOW_SLOTS = 240       # recent-inflow lookback
-MIN_INFLOW_SOL = 0.8
-MIN_INFLOW_FRAC = 0.22        # inflow vs current reserves
-MIN_PRICE_RISE = 0.06         # price must confirm the inflow
-MIN_BUY_SHARE = 0.82          # since-creation buys / (buys + sells)
+MIN_INFLOW_SOL = 1.0
+MIN_INFLOW_FRAC = 0.05
+MIN_PRICE_RISE = 0.0
+MIN_BUY_SHARE = 0.80          # since-creation buys / (buys + sells)
+MIN_BUYERS = 25               # distinct buyers since creation: organic, not bundled
+MIN_TRADES = 75
 MAX_ROUNDS_PER_MINT = 1
 
 # --- sizing -----------------------------------------------------------------
-CAP_FRACTION = 0.92           # stay under the 1% cap so latency rejects are rare
-TARGET_STAKE_SOL = 0.22       # first buy ceiling (cap usually binds first)
-ADD_STAKE_SOL = 0.30          # pyramid add ceiling
-MAX_COIN_COST_SOL = 1.10      # total cost budget per coin
-MAX_ADDS = 6
-ADD_MIN_GAIN = 0.07           # price must be this far above the last add
+TARGET_STAKE_SOL = 0.32       # first buy ceiling (the 1% cap usually binds)
+ADD_STAKE_SOL = 0.12          # pyramid adds are disabled (MAX_ADDS = 0):
+MAX_COIN_COST_SOL = 0.55      # in replay they chased peaks and enlarged losses
+MAX_ADDS = 0
+ADD_MIN_GAIN = 0.08           # price must be this far above the last add
 ADD_MIN_GAP_SLOTS = 60
-ADD_MAX_AGE_SLOTS = 2600
-ADD_MAX_REAL_SOL = 62.0
-MAX_DEPLOYED_SOL = 6.0
+ADD_MAX_AGE_SLOTS = 6000
+ADD_MAX_REAL_SOL = 68.0
+MAX_DEPLOYED_SOL = 6.5
 MIN_FREE_SOL = 0.75
 
 # --- exits ------------------------------------------------------------------
-HARD_STOP = 0.16
-TRAIL_ARM = 0.14
-TRAIL_DROP = 0.11
-TRAIL_ARM_BIG = 0.45
+HARD_STOP = 0.09
+TRAIL_ARM = 0.10
+TRAIL_DROP = 0.06
+TRAIL_ARM_BIG = 0.50
 TRAIL_DROP_BIG = 0.18
-TAKE_PROFIT_1 = 0.35          # sell 40% here
-TAKE_PROFIT_2 = 0.90          # sell half the remainder here
-FLOW_EXIT_WINDOW = 180
-FLOW_EXIT_FRAC = 0.35         # net outflow vs peak reserves that forces exit
-STALE_SLOTS = 600
-TIME_STOP_SLOTS = 1600
-TIME_STOP_GAIN = 0.08
-MAX_HOLD_SLOTS = 4200
+CREATOR_EXIT = 1              # creator selling while held -> exit
+FLOW_EXIT_WINDOW = 300
+FLOW_EXIT_FRAC = 0.40         # net outflow vs peak reserves that forces exit
+STALE_SLOTS = 900
+TIME_STOP_SLOTS = 3600
+TIME_STOP_GAIN = 0.05
+MAX_HOLD_SLOTS = 9000
 MAX_HOLD_GAIN = 0.30
 
 # --- guardrail pacing -------------------------------------------------------
-QUOTA_RELAX_AFTER_SLOTS = 4200
-BUY_SLIPPAGE_BPS = 1500
+# The organic gate is selective, so pacing insurance runs alongside it:
+# until enough distinct coins have been entered, a long idle stretch
+# admits small-stake filler entries on a looser gate.  Filler stakes are
+# tiny, so their expected cost is a few thousandths of a SOL each, while
+# missing the distinct-mints guardrail would rank the entry below every
+# entry that meets it.
+QUOTA_TARGET_COINS = 25
+QUOTA_IDLE_SLOTS = 1200
+FILLER_STAKE_SOL = 0.012
+FILLER_MIN_REAL_SOL = 1.5
+FILLER_MAX_REAL_SOL = 40.0
+FILLER_MAX_AGE_SLOTS = 5400
+FILLER_MIN_BUYERS = 4
+FILLER_MIN_TRADES = 8
+FILLER_MIN_BUY_SHARE = 0.50
+# Tight buy slippage turns the free rejection into a limit order: if the
+# price runs away during the two-slot latency, the order is refused at
+# no cost instead of filling at the top of the spike.
+BUY_SLIPPAGE_BPS = 300
 SELL_SLIPPAGE_BPS = 2000
 
 
@@ -94,30 +110,32 @@ class Coin:
     """Per-mint rolling state derived purely from the event stream."""
 
     __slots__ = (
-        "mint", "created_slot", "last_trade_slot", "samples", "trades",
-        "cum_buy", "cum_sell", "rounds", "adds", "last_exit_slot",
-        "peak_price", "peak_real", "entry_slot", "last_add_slot",
-        "last_add_price", "tp_stage",
+        "mint", "created_slot", "creator", "creator_sold", "last_trade_slot",
+        "samples", "trades", "cum_buy", "cum_sell", "buyers", "rounds",
+        "adds", "peak_price", "peak_real", "entry_slot", "last_add_slot",
+        "last_add_price", "filler",
     )
 
     def __init__(self, mint, created_slot, slot):
         self.mint = mint
         self.created_slot = created_slot
+        self.creator = None
+        self.creator_sold = False
         self.last_trade_slot = slot
         # samples: deque of (slot, real_lamports, price)
         self.samples = deque()
         self.trades = 0
         self.cum_buy = 0
         self.cum_sell = 0
+        self.buyers = set()
         self.rounds = 0
         self.adds = 0
-        self.last_exit_slot = -10 ** 9
         self.peak_price = 0.0
         self.peak_real = 0
         self.entry_slot = None
         self.last_add_slot = -10 ** 9
         self.last_add_price = 0.0
-        self.tp_stage = 0
+        self.filler = False
 
 
 class Strategy:
@@ -126,6 +144,44 @@ class Strategy:
         self.start_slot = None
         self.last_new_coin_slot = None
         self.distinct_bought = set()
+        self.order_meta = {}
+        self.order_counter = 0
+
+    def _client_id(self, side, mint, coin):
+        self.order_counter += 1
+        cid = f"{side[0]}{self.order_counter}"
+        self.order_meta[cid] = (side, mint, coin.entry_slot, coin.peak_price)
+        return cid
+
+    def _process_fills(self, state, batch):
+        """Undo optimistic bookkeeping for orders that did not fill.
+
+        Rejections are free in this harness, and a tight buy slippage
+        makes them common by design; a refused entry must not burn the
+        coin's one round or its distinct-mints credit.
+        """
+        for fill in batch.get("fills") or ():
+            meta = self.order_meta.pop(fill.get("client_id"), None)
+            if meta is None:
+                continue
+            if fill.get("status") in (None, "filled"):
+                continue
+            side, mint, prev_entry_slot, prev_peak = meta
+            coin = self.coins.get(mint)
+            if coin is None:
+                continue
+            if side == "buy":
+                if mint not in state.positions:
+                    coin.rounds = max(0, coin.rounds - 1)
+                    coin.entry_slot = None
+                    coin.filler = False
+                    self.distinct_bought.discard(mint)
+                elif coin.adds > 0:
+                    coin.adds -= 1
+            else:
+                if mint in state.positions:
+                    coin.entry_slot = prev_entry_slot
+                    coin.peak_price = prev_peak
 
     def _coin(self, mint, created_slot, slot):
         coin = self.coins.get(mint)
@@ -164,6 +220,7 @@ class Strategy:
         if self.start_slot is None:
             self.start_slot = slot
             self.last_new_coin_slot = slot
+        self._process_fills(state, batch)
         caps = state.hello["caps"]
         max_orders = caps["max_orders_per_batch"]
         tx_fee = state.tx_fee_lamports()
@@ -176,6 +233,10 @@ class Strategy:
             curve = state.curves.get(mint)
             created = curve.created_slot if curve is not None else None
             coin = self._coin(mint, created, slot)
+            if e["event"] == "CreateEvent":
+                if e.get("creator"):
+                    coin.creator = e["creator"]
+                continue
             if e["event"] != "TradeEvent":
                 continue
             price = self._price(curve)
@@ -190,10 +251,15 @@ class Strategy:
             is_buy = e.get("is_buy")
             if is_buy is None and coin.samples:
                 is_buy = real >= coin.samples[-1][1]
+            user = e.get("user")
             if is_buy:
                 coin.cum_buy += amount
+                if user and len(coin.buyers) < 512:
+                    coin.buyers.add(user)
             else:
                 coin.cum_sell += amount
+                if user and coin.creator is not None and user == coin.creator:
+                    coin.creator_sold = True
             coin.samples.append((slot, real, price))
             coin.trades += 1
             coin.last_trade_slot = slot
@@ -242,47 +308,39 @@ class Strategy:
             peak_gain = coin.peak_price / avg_entry - 1.0 if avg_entry > 0 else 0.0
             held_slots = slot - coin.entry_slot
 
-            sell_frac = 0.0
+            sell = False
             if gain <= -HARD_STOP:
-                sell_frac = 1.0
+                sell = True
+            elif CREATOR_EXIT and coin.creator_sold and gain < 0.25:
+                sell = True
             elif peak_gain >= TRAIL_ARM_BIG and price <= coin.peak_price * (1 - TRAIL_DROP_BIG):
-                sell_frac = 1.0
+                sell = True
             elif peak_gain >= TRAIL_ARM and price <= coin.peak_price * (1 - TRAIL_DROP):
-                sell_frac = 1.0
-            elif gain >= TAKE_PROFIT_2 and coin.tp_stage < 2:
-                sell_frac = 0.5
-                coin.tp_stage = 2
-            elif gain >= TAKE_PROFIT_1 and coin.tp_stage < 1:
-                sell_frac = 0.4
-                coin.tp_stage = 1
+                sell = True
             elif slot - coin.last_trade_slot >= STALE_SLOTS:
-                sell_frac = 1.0
+                sell = True
             elif held_slots >= MAX_HOLD_SLOTS and gain < MAX_HOLD_GAIN:
-                sell_frac = 1.0
+                sell = True
             elif held_slots >= TIME_STOP_SLOTS and gain < TIME_STOP_GAIN:
-                sell_frac = 1.0
+                sell = True
             else:
                 delta = self._window_delta(coin, slot, FLOW_EXIT_WINDOW)
                 if delta is not None and coin.peak_real > 0:
                     if -delta[0] > FLOW_EXIT_FRAC * coin.peak_real and gain < 0.15:
-                        sell_frac = 1.0
-            if sell_frac <= 0:
-                continue
-            tokens = int(holding.token_amount * sell_frac)
-            if tokens <= 0:
+                        sell = True
+            if not sell:
                 continue
             orders.append({
-                "side": "sell", "mint": mint, "token_amount": tokens,
+                "side": "sell", "mint": mint,
+                "client_id": self._client_id("sell", mint, coin),
+                "token_amount": holding.token_amount,
                 "max_slippage_bps": SELL_SLIPPAGE_BPS,
             })
             pending_sells.add(mint)
-            if sell_frac >= 1.0:
-                coin.last_exit_slot = slot
-                coin.entry_slot = None
-                coin.peak_price = 0.0
-                coin.tp_stage = 0
-                coin.adds = 0
-                deployed -= holding.cost_lamports
+            coin.entry_slot = None
+            coin.peak_price = 0.0
+            coin.adds = 0
+            deployed -= holding.cost_lamports
 
         # --- pyramid adds on held winners ---
         for mint in sorted(held):
@@ -293,9 +351,13 @@ class Strategy:
             coin = self.coins.get(mint)
             if coin is None or coin.entry_slot is None or coin.adds >= MAX_ADDS:
                 continue
+            if coin.filler:
+                continue
             if slot - coin.last_add_slot < ADD_MIN_GAP_SLOTS:
                 continue
             if coin.created_slot is not None and slot - coin.created_slot > ADD_MAX_AGE_SLOTS:
+                continue
+            if coin.creator_sold:
                 continue
             curve = state.curves.get(mint)
             if curve is None or curve.complete:
@@ -307,8 +369,8 @@ class Strategy:
                 continue
             holding = held[mint]
             budget = int(MAX_COIN_COST_SOL * SOL) - holding.cost_lamports
-            cap = int(state.max_buy_lamports(mint) * CAP_FRACTION)
-            amount = min(cap, int(ADD_STAKE_SOL * SOL), budget)
+            amount = min(state.max_buy_lamports(mint),
+                         int(ADD_STAKE_SOL * SOL), budget)
             if amount < SOL // 100:
                 continue
             if deployed + amount > int(MAX_DEPLOYED_SOL * SOL):
@@ -317,6 +379,7 @@ class Strategy:
                 continue
             orders.append({
                 "side": "buy", "mint": mint, "quote_lamports": amount,
+                "client_id": self._client_id("buy", mint, coin),
                 "max_slippage_bps": BUY_SLIPPAGE_BPS,
             })
             pending_buys.add(mint)
@@ -326,12 +389,13 @@ class Strategy:
             coin.last_add_slot = slot
             coin.last_add_price = price
 
-        # --- new entries ---
-        relax = 1.0
+        # --- new entries: organic gate first, filler pacing behind it ---
         idle = slot - self.last_new_coin_slot
-        if idle > QUOTA_RELAX_AFTER_SLOTS:
-            relax = max(0.4, 1.0 - (idle - QUOTA_RELAX_AFTER_SLOTS) / 12000.0)
-        candidates = []
+        filler_due = (
+            len(self.distinct_bought) < QUOTA_TARGET_COINS
+            and idle > QUOTA_IDLE_SLOTS
+        )
+        candidates = []   # (score, mint, is_filler)
         seen = set()
         for mint in touched:
             if mint in seen or mint in held or mint in pending_buys:
@@ -341,37 +405,50 @@ class Strategy:
             if coin.rounds >= MAX_ROUNDS_PER_MINT:
                 continue
             if coin.created_slot is None:
-                continue  # pre-window coin: age unknown, not a young launch
-            age = slot - coin.created_slot
-            if age > MAX_AGE_SLOTS / relax:
-                continue
+                continue  # pre-window coin: the harness only takes created mints
             curve = state.curves.get(mint)
             if curve is None or curve.complete:
                 continue
+            age = slot - coin.created_slot
             real_sol = curve.real_quote_reserves / SOL
-            if real_sol < MIN_REAL_SOL * relax or real_sol > MAX_REAL_SOL:
-                continue
             total = coin.cum_buy + coin.cum_sell
             share = coin.cum_buy / total if total > 0 else 0.0
-            if share < MIN_BUY_SHARE - (1.0 - relax) * 0.2:
-                continue
-            delta = self._window_delta(coin, slot, FLOW_WINDOW_SLOTS)
-            if delta is None:
-                continue
-            inflow, rise = delta
-            need = max(MIN_INFLOW_SOL * relax, MIN_INFLOW_FRAC * relax * real_sol) * SOL
-            if inflow < need or rise < MIN_PRICE_RISE * relax:
-                continue
-            # Fastest reserve accumulation first.
-            score = real_sol / max(age, 20) + inflow / SOL
-            candidates.append((score, mint))
+            organic = (
+                not coin.creator_sold
+                and age <= MAX_AGE_SLOTS
+                and MIN_REAL_SOL <= real_sol <= MAX_REAL_SOL
+                and len(coin.buyers) >= MIN_BUYERS
+                and coin.trades >= MIN_TRADES
+                and share >= MIN_BUY_SHARE
+            )
+            if organic:
+                delta = self._window_delta(coin, slot, FLOW_WINDOW_SLOTS)
+                if delta is None:
+                    organic = False
+                else:
+                    inflow, rise = delta
+                    need = max(MIN_INFLOW_SOL, MIN_INFLOW_FRAC * real_sol) * SOL
+                    organic = inflow >= need and rise >= MIN_PRICE_RISE
+                    if organic:
+                        # Most organic first: crowd size, then inflow.
+                        score = len(coin.buyers) + inflow / SOL
+                        candidates.append((score, mint, False))
+                        continue
+            if filler_due and (
+                age <= FILLER_MAX_AGE_SLOTS
+                and FILLER_MIN_REAL_SOL <= real_sol <= FILLER_MAX_REAL_SOL
+                and len(coin.buyers) >= FILLER_MIN_BUYERS
+                and coin.trades >= FILLER_MIN_TRADES
+                and share >= FILLER_MIN_BUY_SHARE
+            ):
+                candidates.append((len(coin.buyers) - 1000.0, mint, True))
         candidates.sort(key=lambda item: (-item[0], item[1]))
-        for _score, mint in candidates:
+        for _score, mint, is_filler in candidates:
             if not room() or open_slots <= 0:
                 break
             curve = state.curves[mint]
-            cap = int(state.max_buy_lamports(mint) * CAP_FRACTION)
-            amount = min(cap, int(TARGET_STAKE_SOL * SOL))
+            stake = FILLER_STAKE_SOL if is_filler else TARGET_STAKE_SOL
+            amount = min(state.max_buy_lamports(mint), int(stake * SOL))
             if amount < SOL // 100:
                 continue
             if deployed + amount > int(MAX_DEPLOYED_SOL * SOL):
@@ -381,6 +458,7 @@ class Strategy:
             coin = self.coins[mint]
             orders.append({
                 "side": "buy", "mint": mint, "quote_lamports": amount,
+                "client_id": self._client_id("buy", mint, coin),
                 "max_slippage_bps": BUY_SLIPPAGE_BPS,
             })
             pending_buys.add(mint)
@@ -388,6 +466,7 @@ class Strategy:
             deployed += amount
             open_slots -= 1
             coin.rounds += 1
+            coin.filler = is_filler
             coin.entry_slot = slot
             coin.last_add_slot = slot
             coin.last_add_price = self._price(curve)

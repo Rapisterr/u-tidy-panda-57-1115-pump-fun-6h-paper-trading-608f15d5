@@ -33,7 +33,7 @@ CAP_BPS = 100
 MAX_POS = 5
 
 KEEP = (
-    "event", "mint", "slot", "is_buy", "user", "quote_amount",
+    "event", "mint", "slot", "is_buy", "user", "creator", "quote_amount",
     "virtual_token_reserves", "virtual_quote_reserves",
     "real_token_reserves", "real_quote_reserves",
 )
@@ -129,32 +129,38 @@ class Sim:
                 self.sell_count += 1
 
     def execute(self, order, decision_price):
+        # Harness mechanics: rejections pay nothing; buys are exact-in
+        # (quote_lamports includes curve fees); a seeded ~2% of orders
+        # fail and pay only tx fees (approximated deterministically).
         mint = order["mint"]
         curve = self.curves.get(mint)
         cid = order["client_id"]
         if curve is None or curve[4]:
             self.rejects += 1
-            self.cash -= TX_FEE
-            self.fees_paid += TX_FEE
             self.fills.append({"client_id": cid, "status": "rejected"})
             return
         vT, vQ, rT, rQ, _c = curve
         price = vQ / vT if vT else 0.0
         slip_bps = order["max_slippage_bps"]
+        self.order_seq = getattr(self, "order_seq", 0) + 1
+        failed = (self.order_seq * 2654435761) % 100 < 2
         if order["side"] == "buy":
             q = int(order["quote_lamports"])
-            cap = rQ * CAP_BPS // 10_000
             held = len(self.positions)
-            if q > cap or (mint not in self.positions and held >= MAX_POS) \
-                    or self.cash < q + self.fee(q) + TX_FEE \
+            if (mint not in self.positions and held >= MAX_POS) \
+                    or self.cash < q + TX_FEE \
                     or (decision_price > 0 and price > decision_price * (1 + slip_bps / 10_000)):
                 self.rejects += 1
-                self.cash -= TX_FEE
-                self.fees_paid += TX_FEE
                 self.fills.append({"client_id": cid, "status": "rejected"})
                 return
-            tokens = vT - (vT * vQ) // (vQ + q)
-            cost = q + self.fee(q) + TX_FEE
+            if failed:
+                self.cash -= TX_FEE
+                self.fees_paid += TX_FEE
+                self.fills.append({"client_id": cid, "status": "failed"})
+                return
+            net = q - self.fee(q)
+            tokens = vT - (vT * vQ) // (vQ + net)
+            cost = q + TX_FEE
             self.cash -= cost
             self.fees_paid += self.fee(q) + TX_FEE
             pos = self.positions.setdefault(mint, [0, 0])
@@ -163,9 +169,9 @@ class Sim:
             self.coin_bought[mint] += q
             self.buy_count += 1
             curve[0] -= tokens
-            curve[1] += q
+            curve[1] += net
             curve[2] -= tokens
-            curve[3] += q
+            curve[3] += net
             self.fills.append({"client_id": cid, "status": "filled"})
         else:
             tokens = int(order["token_amount"])
@@ -173,9 +179,12 @@ class Sim:
             if pos is None or tokens > pos[0] or tokens <= 0 \
                     or (decision_price > 0 and price < decision_price * (1 - slip_bps / 10_000)):
                 self.rejects += 1
+                self.fills.append({"client_id": cid, "status": "rejected"})
+                return
+            if failed:
                 self.cash -= TX_FEE
                 self.fees_paid += TX_FEE
-                self.fills.append({"client_id": cid, "status": "rejected"})
+                self.fills.append({"client_id": cid, "status": "failed"})
                 return
             out = self.quote_out(mint, tokens)
             proceeds = out - self.fee(out) - TX_FEE
